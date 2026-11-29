@@ -64,6 +64,25 @@ def test_decide_leaves_the_thermostat_alone_when_someone_left_just_now(settings)
     assert "unchanged" in decision.reason
 
 
+def test_decide_asks_to_be_revisited_when_the_away_delay_ends(settings):
+    assert decide(_situation(seconds_since_last_departure=60), settings).recheck_after == AWAY_DELAY - 60
+
+
+@pytest.mark.parametrize(
+    "someone_home,since_departure,since_increase",
+    [
+        (True, 60, None),
+        (False, 60, 600),  # pre-heating
+        (False, AWAY_DELAY, None),  # away
+        (None, 60, None),  # presence unknown
+    ],
+)
+def test_decide_waits_for_the_next_cycle_outside_the_away_delay(settings, someone_home, since_departure, since_increase):
+    situation = _situation(someone_home=someone_home, seconds_since_last_departure=since_departure, seconds_since_scheduled_increase=since_increase)
+
+    assert decide(situation, settings).recheck_after is None
+
+
 @pytest.mark.parametrize(
     "away_delay,since_departure",
     [

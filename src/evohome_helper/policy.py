@@ -28,6 +28,9 @@ class Situation:
 class Decision:
     mode: HeatingMode | None  # None: leave the thermostat unchanged
     reason: str
+    # seconds until the decision is due to change by itself (an away delay that ends);
+    # None: no such moment, the regular interval will do
+    recheck_after: float | None = None
 
 
 def decide(situation: Situation, settings: Settings) -> Decision:
@@ -50,7 +53,11 @@ def decide(situation: Situation, settings: Settings) -> Decision:
         # a tracker that briefly drops out must not cost a switch to away and one back;
         # unchanged rather than normal, so a restart during the delay does not undo an
         # away mode that is already set
-        return Decision(None, "no one is home, but someone left only just now; leaving the thermostat unchanged")
+        return Decision(
+            None,
+            "no one is home, but someone left only just now; leaving the thermostat unchanged",
+            recheck_after=settings.presence_away_delay - situation.seconds_since_last_departure,
+        )
 
     return Decision(HeatingMode.AWAY, "no one is home")
 

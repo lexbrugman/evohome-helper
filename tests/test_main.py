@@ -17,6 +17,7 @@ import main
 from evohome_helper.evohome_client import LocationNotFound
 
 from evohome_helper.evohome import EvohomeController
+from evohome_helper.policy import Decision
 
 
 def _preheat_schedule(evohome_factory, *, in_window):
@@ -189,8 +190,8 @@ def _minimal_app(settings, *, interval, arrivals=0, someone_home=False):
 
 async def _run_cycles(app, outcomes):
     """Run the loop for one cycle per outcome -- an exception to fail with, a callable to
-    call, or None to simply succeed -- and shut it down during the last one; returns how
-    long that took."""
+    call, a decision to return, or None to simply succeed -- and shut it down during the
+    last one; returns how long that took."""
     outcomes = list(outcomes)
 
     async def cycle():
@@ -199,8 +200,11 @@ async def _run_cycles(app, outcomes):
             os.kill(os.getpid(), signal.SIGTERM)
         if isinstance(outcome, Exception):
             raise outcome
+        if isinstance(outcome, Decision):
+            return outcome
         if outcome is not None:
             outcome()
+        return Decision(None, "")
 
     app.determine_and_set_thermostat_mode = AsyncMock(side_effect=cycle)
     started = asyncio.get_running_loop().time()
@@ -253,6 +257,28 @@ async def test_run_waits_out_the_interval_when_no_one_arrives(settings, monkeypa
     app = _minimal_app(settings, interval=0.2)
 
     assert await _run_cycles(app, [None, None]) >= 0.2
+
+
+async def test_run_revisits_the_decision_when_it_asks_to(settings, monkeypatch):
+    # an away delay that ends before the next regular cycle
+    monkeypatch.setattr(main, "MINIMUM_CYCLE_GAP", 0.01)
+    app = _minimal_app(settings, interval=60)
+
+    await _run_cycles(app, [Decision(None, "", recheck_after=0.05), None])
+
+
+async def test_run_keeps_the_minimum_gap_between_cycles_when_a_decision_is_revisited(settings, monkeypatch):
+    monkeypatch.setattr(main, "MINIMUM_CYCLE_GAP", 0.2)
+    app = _minimal_app(settings, interval=60)
+
+    assert await _run_cycles(app, [Decision(None, "", recheck_after=0), None]) >= 0.2
+
+
+async def test_run_never_waits_longer_than_the_interval_to_revisit_a_decision(settings, monkeypatch):
+    monkeypatch.setattr(main, "MINIMUM_CYCLE_GAP", 0.01)
+    app = _minimal_app(settings, interval=0.2)
+
+    assert await _run_cycles(app, [Decision(None, "", recheck_after=60), None]) >= 0.2
 
 
 async def test_run_stops_the_arrival_listener_on_shutdown(settings):

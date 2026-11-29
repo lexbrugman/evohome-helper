@@ -23,7 +23,8 @@ Presence is read from Home Assistant entities that report `home` when someone is
 entity's state change time (`last_changed`).
 
 The thermostat is checked every interval. Someone arriving at an empty home does not
-have to wait for that: Home Assistant reports the arrival as it happens.
+have to wait for that: Home Assistant reports the arrival as it happens. Nor does the
+switch to away: the thermostat is checked again as soon as the away delay ends.
 
 Manual changes on the thermostat (a system mode or a zone override set by hand) are
 left alone until they are cleared.

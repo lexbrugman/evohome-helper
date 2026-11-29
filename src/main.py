@@ -13,7 +13,7 @@ from evohome_helper.arrivals import ArrivalListener
 from evohome_helper.evohome import EvohomeController
 from evohome_helper.evohome_client import UNRECOVERABLE_ERRORS, EvohomeService, is_transient_error
 from evohome_helper.homeassistant import HomeAssistantClient
-from evohome_helper.policy import Situation, decide
+from evohome_helper.policy import Decision, Situation, decide
 from evohome_helper.presence import PresenceTracker
 from evohome_helper.weather import WeatherService
 from settings import Settings
@@ -85,7 +85,7 @@ class Application:
         self._someone_arrived = asyncio.Event()
         self._consecutive_failures = 0
 
-    async def determine_and_set_thermostat_mode(self) -> None:
+    async def determine_and_set_thermostat_mode(self) -> Decision:
         await self._presence.refresh()
         location = await self._evohome_service.get_location()
 
@@ -122,6 +122,8 @@ class Application:
         if decision.mode is not None:
             await self._controller.apply(decision.mode, location)
 
+        return decision
+
     async def run(self) -> None:
         try:
             with _shutdown_signals() as shutdown_event:
@@ -131,8 +133,8 @@ class Application:
                         # during the cycle may have been missed by it and must start another one
                         self._someone_arrived.clear()
 
-                        await self._run_cycle()
-                        await self._wait_for_next_cycle(shutdown_event)
+                        recheck_after = await self._run_cycle()
+                        await self._wait_for_next_cycle(shutdown_event, recheck_after)
         finally:
             logger.info("shutting down")
 
@@ -145,11 +147,12 @@ class Application:
         if not self._presence.is_someone_home():
             self._someone_arrived.set()
 
-    async def _run_cycle(self) -> None:
-        """Run one cycle. Its failure is logged and survived, so the loop carries on --
-        except a misconfiguration, which is raised to end it."""
+    async def _run_cycle(self) -> float | None:
+        """Run one cycle, and return how soon its decision wants to be revisited. Its
+        failure is logged and survived, so the loop carries on -- except a
+        misconfiguration, which is raised to end it."""
         try:
-            await self.determine_and_set_thermostat_mode()
+            decision = await self.determine_and_set_thermostat_mode()
         except UNRECOVERABLE_ERRORS as error:
             # exit so a misconfiguration is visible instead of retried forever
             logger.critical("%s; exiting", error)
@@ -157,14 +160,16 @@ class Application:
         except Exception as error:
             if not is_transient_error(error):
                 logger.exception("error in loop")
-                return
+                return None
 
             # expected during an outage, and the retries already logged their attempts:
             # one line, no traceback
             logger.warning("cycle failed: %s: %s", type(error).__name__, error)
             await self._count_failure()
+            return None
         else:
             self._consecutive_failures = 0
+            return decision.recheck_after
 
     async def _count_failure(self) -> None:
         # only failures that recreating the evohome client can plausibly cure (a wedged
@@ -178,16 +183,20 @@ class Application:
             await self._evohome_service.reset()
             self._consecutive_failures = 0
 
-    async def _wait_for_next_cycle(self, shutdown_event: asyncio.Event) -> None:
-        """Sleep out the interval, or until someone arrives home (but then at least the
-        minimum gap between cycles), or until shutdown."""
-        minimum_gap = min(MINIMUM_CYCLE_GAP, self._settings.interval)
+    async def _wait_for_next_cycle(self, shutdown_event: asyncio.Event, recheck_after: float | None) -> None:
+        """Sleep out the interval, or less when the last decision wants to be revisited
+        sooner (an away delay that ends), or until someone arrives home -- but in both
+        cases at least the minimum gap between cycles -- or until shutdown."""
+        sleep = self._settings.interval
+        if recheck_after is not None:
+            sleep = min(sleep, max(recheck_after, MINIMUM_CYCLE_GAP))
+        minimum_gap = min(MINIMUM_CYCLE_GAP, sleep)
 
         await _wait_for_any(minimum_gap, shutdown_event)
         if shutdown_event.is_set():
             return
 
-        await _wait_for_any(self._settings.interval - minimum_gap, shutdown_event, self._someone_arrived)
+        await _wait_for_any(sleep - minimum_gap, shutdown_event, self._someone_arrived)
         if self._someone_arrived.is_set():
             logger.info("someone arrived home; not waiting for the next interval")
 
