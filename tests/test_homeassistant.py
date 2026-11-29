@@ -68,7 +68,7 @@ async def test_session_is_reused_until_closed(settings):
     await client.close()
 
 
-_TRIGGER = {"platform": "state", "entity_id": ["person.a"], "to": "home"}
+_TRIGGER = {"trigger": "state", "entity_id": ["person.a"], "to": "home"}
 
 
 @pytest.fixture

@@ -62,7 +62,7 @@ class ArrivalListener:
 
     async def _listen(self, on_arrival: Callable[[], None]) -> None:
         """Report arrivals until the connection is lost, which raises."""
-        trigger = {"platform": "state", "entity_id": self._settings.homeassistant_presence_entities, "to": "home"}
+        trigger = {"trigger": "state", "entity_id": self._settings.homeassistant_presence_entities, "to": "home"}
 
         async with self._homeassistant.subscribe_trigger(trigger) as firings:
             self._subscribed = True

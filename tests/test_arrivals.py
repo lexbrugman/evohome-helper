@@ -48,7 +48,7 @@ async def test_subscribes_to_the_presence_entities_arriving_home(listen):
         {
             "id": 1,
             "type": "subscribe_trigger",
-            "trigger": {"platform": "state", "entity_id": ["person.a", "person.b"], "to": "home"},
+            "trigger": {"trigger": "state", "entity_id": ["person.a", "person.b"], "to": "home"},
         }
     ]
 
