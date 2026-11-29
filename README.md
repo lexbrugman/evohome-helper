@@ -46,7 +46,7 @@ poetry install --with dev
 poetry run pytest
 ```
 
-The service only runs inside the Home Assistant add-on: it reads its configuration
+The service only runs inside the Home Assistant app: it reads its configuration
 from `/data/options.json` and talks to Home Assistant through the supervisor API,
-neither of which exists outside the add-on container. The test suite is the local
-development loop; to try changes for real, install the edge build of the add-on.
+neither of which exists outside the app container. The test suite is the local
+development loop; to try changes for real, install the edge build of the app.

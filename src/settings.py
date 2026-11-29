@@ -4,13 +4,13 @@ import os
 from dataclasses import dataclass
 from enum import StrEnum
 
-# where the Home Assistant supervisor mounts the add-on configuration
+# where the Home Assistant supervisor mounts the app configuration
 _OPTIONS_PATH = "/data/options.json"
 
 
 class AwayMode(StrEnum):
-    """The away_mode option, by the names the add-on schema offers (its match(...) list
-    in ha-apps must stay identical to these values)."""
+    """The away_mode option, by the names the app schema offers (its list(...) of
+    values in ha-apps must stay identical to these)."""
 
     AWAY = "away"
     ECO = "eco"
@@ -45,8 +45,8 @@ class Settings:
 
     @classmethod
     def load(cls) -> "Settings":
-        # read the add-on configuration from Home Assistant; called once at startup so
-        # that importing this module has no side effects (and works outside the add-on)
+        # read the app configuration from Home Assistant; called once at startup so
+        # that importing this module has no side effects (and works outside the app)
         with open(_OPTIONS_PATH) as f:
             config = json.load(f)
 
@@ -65,7 +65,7 @@ class Settings:
             homeassistant_auto_eco_weather_entity=config["auto_eco"].get("weather_entity") or None,
             presence_last_home_grace_time=config["presence"]["last_home_grace_time"],
             presence_heating_schedule_grace_time=config["presence"]["heating_schedule_grace_time"],
-            # newer than the other options: an add-on configuration from before it existed lacks the key
+            # newer than the other options: an app configuration from before it existed lacks the key
             presence_away_delay=config["presence"].get("away_delay", 300),
             auto_eco_enabled=config["auto_eco"]["enabled"],
             auto_eco_outside_temp_threshold=config["auto_eco"]["outside_temp_threshold"],

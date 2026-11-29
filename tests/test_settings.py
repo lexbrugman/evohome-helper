@@ -21,8 +21,8 @@ def _write_options(tmp_path, options):
 
 
 def test_load_maps_the_options_json_structure(monkeypatch, tmp_path):
-    """Pin the mapping between the add-on's options.json and the Settings fields; a key
-    rename on either side must fail this test instead of crash-looping the add-on."""
+    """Pin the mapping between the app's options.json and the Settings fields; a key
+    rename on either side must fail this test instead of crash-looping the app."""
     options = {
         "evohome": {
             "location_name": "MyHome",
@@ -77,14 +77,14 @@ def _load(monkeypatch, tmp_path, **sections) -> Settings:
 
 @pytest.mark.parametrize("weather_entity", [{"weather_entity": ""}, {}], ids=["empty", "absent"])
 def test_load_treats_an_empty_or_absent_weather_entity_as_not_configured(monkeypatch, tmp_path, weather_entity):
-    # the add-on marks the option as optional (str?), so the key may be missing entirely
+    # the app marks the option as optional (str?), so the key may be missing entirely
     auto_eco = {"enabled": False, "outside_temp_threshold": 14.5, "inside_temp_diff": 2.0, **weather_entity}
 
     assert _load(monkeypatch, tmp_path, auto_eco=auto_eco).homeassistant_auto_eco_weather_entity is None
 
 
 def test_load_defaults_the_away_delay_when_the_option_is_absent(monkeypatch, tmp_path):
-    # an add-on configuration from before the option existed must not crash-loop the add-on
+    # an app configuration from before the option existed must not crash-loop the app
     assert _load(monkeypatch, tmp_path).presence_away_delay == 300
 
 
