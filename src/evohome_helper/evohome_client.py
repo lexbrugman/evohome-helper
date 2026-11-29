@@ -178,10 +178,8 @@ class EvohomeService:
 
             return self._client
 
-    async def get_location(self, location_name: str | None = None) -> Location:
-        if not location_name:
-            location_name = self._settings.evohome_location_name
-
+    async def get_location(self) -> Location:
+        location_name = self._settings.evohome_location_name
         client = await self._get_client()
         for location in client.locations:
             if location.name == location_name:

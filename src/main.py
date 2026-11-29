@@ -167,9 +167,9 @@ class Application:
             logger.warning("cycle failed: %s: %s", type(error).__name__, error)
             await self._count_failure()
             return None
-        else:
-            self._consecutive_failures = 0
-            return decision.recheck_after
+
+        self._consecutive_failures = 0
+        return decision.recheck_after
 
     async def _count_failure(self) -> None:
         # only failures that recreating the evohome client can plausibly cure (a wedged

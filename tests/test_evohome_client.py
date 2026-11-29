@@ -27,12 +27,12 @@ async def test_get_location_uses_default_name(make_service, settings, evohome_fa
     assert loc is state.location
 
 
-async def test_get_location_raises_for_missing_location(make_service, evohome_factory):
+async def test_get_location_raises_for_missing_location(make_service, settings, evohome_factory):
     state = evohome_factory.complete_state(location_name="KnownLocation")
-    service = make_service(locations=[state.location])
+    service = make_service(config=replace(settings, evohome_location_name="unknown"), locations=[state.location])
 
     with pytest.raises(evohome_client.LocationNotFound):
-        await service.get_location("unknown")
+        await service.get_location()
 
 
 async def test_client_returns_existing_client(make_service):
