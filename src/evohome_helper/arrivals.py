@@ -46,6 +46,9 @@ class ArrivalListener:
                 await self._listen(on_arrival)
             except Exception as error:
                 reason = f"{type(error).__name__}: {error}"
+            else:
+                # not expected (a lost connection raises), but just as much the end of it
+                reason = "the subscription ended"
 
             if self._subscribed:
                 # it worked for a while: a new outage, so start over

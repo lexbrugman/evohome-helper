@@ -95,3 +95,24 @@ async def test_does_not_listen_without_presence_entities():
     listener = ArrivalListener(HomeAssistantClient(settings), settings)
 
     await asyncio.wait_for(listener.run(lambda: None), timeout=1)
+
+
+async def test_warns_when_the_subscription_ends_without_an_error(caplog):
+    settings = make_settings()
+    listener = ArrivalListener(HomeAssistantClient(settings), settings)
+    ended = asyncio.Event()
+
+    async def _listen(on_arrival):
+        ended.set()
+
+    listener._listen = _listen
+    task = asyncio.create_task(listener.run(lambda: None))
+    try:
+        await asyncio.wait_for(ended.wait(), timeout=1)
+        await asyncio.sleep(0)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    warnings = [record.message for record in caplog.records if record.levelno == logging.WARNING]
+    assert warnings == ["not listening for arrivals, falling back to polling until reconnected: the subscription ended"]
