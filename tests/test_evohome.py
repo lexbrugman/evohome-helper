@@ -2,6 +2,7 @@ import pytest
 
 from dataclasses import replace
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from freezegun import freeze_time
 
 from evohomeasync2 import FaultType, SystemMode, ZoneMode
@@ -250,6 +251,17 @@ def test_schedule_summary_seconds_since_increase_counts_on_through_a_following_d
 
     with freeze_time("2024-04-07 12:09:00"):  # in the setback, 14 minutes after the increase
         assert controller.get_schedule_summary(state.location).seconds_since_increase == 14 * 60
+
+
+def test_schedule_summary_seconds_since_increase_is_elapsed_time_across_a_dst_change(controller_factory, evohome_factory):
+    state = evohome_factory.complete_state(schedule=evohome_factory.preheat_schedule(20, "01:00:00"))
+    state.location.tzinfo = ZoneInfo("Europe/Amsterdam")
+    controller = controller_factory()
+
+    # 04:00 CET: the clocks went back from 03:00 to 02:00 since the 01:00 CEST increase,
+    # so 3 hours on the wall clock but 4 hours elapsed
+    with freeze_time("2024-10-27 03:00:00"):
+        assert controller.get_schedule_summary(state.location).seconds_since_increase == 4 * 3600
 
 
 def test_get_zones_filters_zones_with_unusable_data(controller_factory, evohome_factory):

@@ -1,7 +1,7 @@
 import inspect
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from typing import NamedTuple
 from unittest.mock import AsyncMock, Mock
 
@@ -126,10 +126,11 @@ class FakeGateway:
 class FakeLocation:
     name: str = "Home"
     gateways: list = field(default_factory=list)
+    tzinfo: tzinfo = UTC
 
     def now(self):
         # the real Location.now() returns an aware datetime, in the location's own timezone
-        return datetime.now(UTC)
+        return datetime.now(UTC).astimezone(self.tzinfo)
 
     async def update(self):
         pass

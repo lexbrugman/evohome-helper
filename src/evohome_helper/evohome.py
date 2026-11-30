@@ -2,7 +2,7 @@ import logging
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from typing import NamedTuple
 
 from evohomeasync2 import ControlSystem, DayOfWeek, FaultType, Location, SystemMode, Zone, ZoneMode
@@ -141,7 +141,9 @@ class EvohomeController:
 
         return ScheduleSummary(
             highest_setpoint=max(active_setpoints, default=None),
-            seconds_since_increase=(now - max(increase_times)).total_seconds() if increase_times else None,
+            # elapsed time in UTC: between two local times of the same timezone, Python
+            # subtracts wall-clock times, which is an hour off across a DST change
+            seconds_since_increase=(now.astimezone(UTC) - max(increase_times).astimezone(UTC)).total_seconds() if increase_times else None,
         )
 
     async def apply(self, mode: HeatingMode, location: Location) -> None:
