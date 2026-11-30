@@ -8,6 +8,7 @@ import signal
 from collections.abc import AsyncIterator, Coroutine, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from logging import config as log_config
+from typing import Any
 
 from evohome_helper.arrivals import ArrivalListener
 from evohome_helper.evohome import EvohomeController
@@ -44,7 +45,7 @@ def _shutdown_signals() -> Iterator[asyncio.Event]:
 
 
 @asynccontextmanager
-async def _in_background(coroutine: Coroutine) -> AsyncIterator[None]:
+async def _in_background(coroutine: Coroutine[Any, Any, None]) -> AsyncIterator[None]:
     """Run the coroutine alongside the block, and cancel it when the block ends."""
     task = asyncio.create_task(coroutine)
     try:

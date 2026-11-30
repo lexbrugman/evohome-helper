@@ -43,7 +43,7 @@ def make_settings(**overrides) -> Settings:
         homeassistant_url="http://ha.local",
         homeassistant_websocket_url="ws://ha.local/websocket",
         homeassistant_token="token",
-        homeassistant_presence_entities=["person.a", "person.b"],
+        homeassistant_presence_entities=("person.a", "person.b"),
         homeassistant_auto_eco_weather_entity="weather.home",
         presence_last_home_grace_time=86400,
         presence_heating_schedule_grace_time=1800,

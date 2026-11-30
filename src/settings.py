@@ -28,7 +28,7 @@ class Settings:
     homeassistant_url: str
     homeassistant_websocket_url: str
     homeassistant_token: str
-    homeassistant_presence_entities: list[str]
+    homeassistant_presence_entities: tuple[str, ...]
     homeassistant_auto_eco_weather_entity: str | None
     presence_last_home_grace_time: float
     presence_heating_schedule_grace_time: float
@@ -60,7 +60,7 @@ class Settings:
             homeassistant_url="http://supervisor/core",
             homeassistant_websocket_url="ws://supervisor/core/websocket",
             homeassistant_token=os.environ["SUPERVISOR_TOKEN"],
-            homeassistant_presence_entities=config["presence"]["entities"],
+            homeassistant_presence_entities=tuple(config["presence"]["entities"]),
             # the option is optional: an empty or absent entity id means "not configured"
             homeassistant_auto_eco_weather_entity=config["auto_eco"].get("weather_entity") or None,
             presence_last_home_grace_time=config["presence"]["last_home_grace_time"],

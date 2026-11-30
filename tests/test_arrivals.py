@@ -91,7 +91,7 @@ async def test_keeps_retrying_rejected_credentials_but_warns_once(listen, caplog
 
 async def test_does_not_listen_without_presence_entities():
     # returns instead of connecting (to a host that does not even exist here)
-    settings = make_settings(homeassistant_presence_entities=[])
+    settings = make_settings(homeassistant_presence_entities=())
     listener = ArrivalListener(HomeAssistantClient(settings), settings)
 
     await asyncio.wait_for(listener.run(lambda: None), timeout=1)

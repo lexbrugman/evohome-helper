@@ -1,7 +1,9 @@
 import logging
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 from evohome_helper.homeassistant import HomeAssistantClient
 from settings import Settings
@@ -29,7 +31,7 @@ class ZonePresence:
     left_at: datetime | None = None
 
 
-def _parse_last_changed(entity_state: dict, entity_id: str) -> datetime | None:
+def _parse_last_changed(entity_state: dict[str, Any], entity_id: str) -> datetime | None:
     # Home Assistant always includes the moment the state last changed as an aware ISO
     # 8601 timestamp
     try:
@@ -76,7 +78,7 @@ class PresenceTracker:
             default=None,
         )
 
-    def _home_records(self):
+    def _home_records(self) -> Iterator[ZonePresence]:
         for entity_id in self._settings.homeassistant_presence_entities:
             records = self._zones.get(entity_id)
             if records is not None:

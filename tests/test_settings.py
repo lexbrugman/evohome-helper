@@ -57,7 +57,7 @@ def test_load_maps_the_options_json_structure(monkeypatch, tmp_path):
     assert settings.homeassistant_url == "http://supervisor/core"
     assert settings.homeassistant_websocket_url == "ws://supervisor/core/websocket"
     assert settings.homeassistant_token == "supervisor-token"
-    assert settings.homeassistant_presence_entities == ["person.a", "person.b"]
+    assert settings.homeassistant_presence_entities == ("person.a", "person.b")
     assert settings.homeassistant_auto_eco_weather_entity == "weather.home"
     assert settings.presence_last_home_grace_time == 1200
     assert settings.presence_heating_schedule_grace_time == 1800

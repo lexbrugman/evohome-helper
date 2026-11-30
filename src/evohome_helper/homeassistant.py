@@ -3,6 +3,7 @@ import logging
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 import aiohttp
 
@@ -23,7 +24,7 @@ class HomeAssistantClient:
         self._settings = settings
         self._session: aiohttp.ClientSession | None = None
 
-    async def get_entity_state(self, entity_id: str) -> dict | None:
+    async def get_entity_state(self, entity_id: str) -> dict[str, Any] | None:
         url = f"{self._settings.homeassistant_url}/api/states/{entity_id}"
 
         try:
@@ -38,7 +39,7 @@ class HomeAssistantClient:
             return None
 
     @asynccontextmanager
-    async def subscribe_trigger(self, trigger: dict) -> AsyncIterator[AsyncIterator[dict]]:
+    async def subscribe_trigger(self, trigger: dict[str, Any]) -> AsyncIterator[AsyncIterator[dict[str, Any]]]:
         """Subscribe to a trigger over the websocket API. Entered once Home Assistant has
         accepted the subscription; yields the variables of each firing, and raises when
         the connection is lost. Any failure raises: reconnecting is the caller's call."""
@@ -75,7 +76,7 @@ class HomeAssistantClient:
             raise ConnectionError(f"authentication failed: {response.get('message')}")
 
     @staticmethod
-    async def _firings(websocket: aiohttp.ClientWebSocketResponse) -> AsyncIterator[dict]:
+    async def _firings(websocket: aiohttp.ClientWebSocketResponse) -> AsyncIterator[dict[str, Any]]:
         async for message in websocket:
             if message.type != aiohttp.WSMsgType.TEXT:
                 continue
@@ -92,7 +93,7 @@ class HomeAssistantClient:
 
         return self._session
 
-    def _headers(self) -> dict:
+    def _headers(self) -> dict[str, str]:
         return {
             "Authorization": f"Bearer {self._settings.homeassistant_token}",
             "content-type": "application/json",

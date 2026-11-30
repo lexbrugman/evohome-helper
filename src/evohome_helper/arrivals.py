@@ -2,6 +2,7 @@ import asyncio
 import logging
 
 from collections.abc import Callable
+from typing import Any
 
 from evohome_helper.homeassistant import HomeAssistantClient
 from settings import Settings
@@ -12,7 +13,7 @@ _RECONNECT_DELAY_MIN = 5
 _RECONNECT_DELAY_MAX = 300
 
 
-def _is_arrival(variables: dict) -> bool:
+def _is_arrival(variables: dict[str, Any]) -> bool:
     # the trigger should not fire while the state stays "home" (person entities update
     # their attributes with every location fix), but each wake costs a vendor API call,
     # so do not depend on it
