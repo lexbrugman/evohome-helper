@@ -49,22 +49,29 @@ def decide(situation: Situation, settings: Settings) -> Decision:
     if in_daily_use and in_preheat_window:
         return _normal(situation, settings, "no one is home, but pre-heating after a scheduled setpoint increase as the home is in daily use")
 
-    if _within(situation.seconds_since_last_departure, settings.presence_away_delay):
+    if (delay_left := _time_left(situation.seconds_since_last_departure, settings.presence_away_delay)) is not None:
         # a tracker that briefly drops out must not cost a switch to away and one back;
         # unchanged rather than normal, so a restart during the delay does not undo an
         # away mode that is already set
         return Decision(
             None,
             "no one is home, but someone left only just now; leaving the thermostat unchanged",
-            recheck_after=settings.presence_away_delay - situation.seconds_since_last_departure,
+            recheck_after=delay_left,
         )
 
     return Decision(HeatingMode.AWAY, "no one is home")
 
 
-def _within(elapsed: float | None, window: float) -> bool:
+def _time_left(elapsed: float | None, window: float) -> float | None:
+    """The seconds left in the window; None outside it."""
     # an event that never happened (or whose time is unknown) is in no window
-    return elapsed is not None and elapsed < window
+    if elapsed is None or elapsed >= window:
+        return None
+    return window - elapsed
+
+
+def _within(elapsed: float | None, window: float) -> bool:
+    return _time_left(elapsed, window) is not None
 
 
 def _normal(situation: Situation, settings: Settings, reason: str) -> Decision:
