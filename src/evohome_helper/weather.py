@@ -1,22 +1,33 @@
 import logging
-import settings
 
-from evohome_helper import homeassistant
+from evohome_helper.homeassistant import HomeAssistantClient
+from settings import Settings
 
 logger = logging.getLogger(__name__)
 
 
-async def get_current_temperature() -> float | None:
-    ha_weather_entity = settings.HOMEASSISTANT_AUTO_ECO_WEATHER_ENTITY
-    if ha_weather_entity is None:
-        return None
+class WeatherService:
+    def __init__(self, homeassistant: HomeAssistantClient, settings: Settings):
+        self._homeassistant = homeassistant
+        self._settings = settings
 
-    entity_state = await homeassistant.get_entity_state(ha_weather_entity)
-    if entity_state is None:
-        return None
+    async def get_current_temperature(self) -> float | None:
+        weather_entity = self._settings.homeassistant_auto_eco_weather_entity
+        if weather_entity is None:
+            return None
 
-    current_temperature = entity_state.get("attributes", {}).get("temperature")
-    if current_temperature is None:
-        return None
+        entity_state = await self._homeassistant.get_entity_state(weather_entity)
+        if entity_state is None:
+            return None
 
-    return round(current_temperature, 1)
+        current_temperature = entity_state.get("attributes", {}).get("temperature")
+        if current_temperature is None:
+            return None
+
+        # misbehaving integrations can expose the temperature as a string (or worse);
+        # a bad reading must never abort the control cycle
+        try:
+            return round(float(current_temperature), 1)
+        except (TypeError, ValueError):
+            logger.warning("ignoring the non-numeric temperature %r of weather entity '%s'", current_temperature, weather_entity)
+            return None

@@ -7,18 +7,26 @@ on:
     tags:
       - '*'
 
+concurrency:
+  group: publisher-${{ github.ref }}
+  cancel-in-progress: true
+
+# the app build in ha-apps is triggered with its own token; this one only needs to read the repository
+permissions:
+  contents: read
+
 jobs:
   tests:
     runs-on: ubuntu-latest
     name: Test
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v6.3.0
+        uses: actions/setup-python@v7.0.0
         with:
-          python-version: '3.13'
+          python-version: '3.14'
 
       - name: Install dependencies
         run: |
@@ -36,29 +44,40 @@ jobs:
     if: ${{ (github.ref_type == 'branch' && github.ref_name == 'dev') || (github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) }}
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@v7.0.1
 
       - name: Prepare build data
         id: build_data
+        # passed through the environment, never interpolated into the script: a branch or
+        # tag name is chosen by whoever pushes it and could otherwise inject shell code
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          ARTIFACT_URL: ${{ github.server_url }}/${{ github.repository }}/archive/${{ github.sha }}.tar.gz
         run: |
-          if [[ "${{ github.ref_type }}" == "branch" && "${{ github.ref_name }}" == "dev" ]]; then
-            echo "app=evohome_helper_edge" >> $GITHUB_OUTPUT
-            echo "version=dev-$(git rev-parse --short ${{ github.sha }})" >> $GITHUB_OUTPUT
-          elif [[ "${{ github.ref_type }}" == "tag" && "${{ github.ref_name }}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "app=evohome_helper" >> $GITHUB_OUTPUT
-            echo "version=$(echo "${{ github.ref_name }}" | sed 's/^v//')" >> $GITHUB_OUTPUT
+          if [[ "$REF_TYPE" == "branch" && "$REF_NAME" == "dev" ]]; then
+            echo "app=evohome_helper_edge" >> "$GITHUB_OUTPUT"
+            echo "version=dev-$(git rev-parse --short "$SHA")" >> "$GITHUB_OUTPUT"
+          elif [[ "$REF_TYPE" == "tag" && "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "app=evohome_helper" >> "$GITHUB_OUTPUT"
+            echo "version=${REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
             exit 1
           fi
-          echo "artifact_url=${{ github.server_url }}/${{ github.repository }}/archive/${{ github.sha }}.tar.gz" >> $GITHUB_OUTPUT
+          echo "artifact_url=$ARTIFACT_URL" >> "$GITHUB_OUTPUT"
 
       - name: Trigger app build
         env:
           GH_TOKEN: ${{ secrets.HA_APPS_PAT }}
+          REPOSITORY: ${{ github.repository_owner }}/ha-apps
+          APP: ${{ steps.build_data.outputs.app }}
+          VERSION: ${{ steps.build_data.outputs.version }}
+          ARTIFACT_URL: ${{ steps.build_data.outputs.artifact_url }}
         run: |
           gh workflow run builder.yaml \
-            --repo ${{ github.repository_owner }}/ha-apps \
+            --repo "$REPOSITORY" \
             --ref master \
-            -f app=${{ steps.build_data.outputs.app }} \
-            -f version=${{ steps.build_data.outputs.version }} \
-            -f artifact_url=${{ steps.build_data.outputs.artifact_url }}
+            -f app="$APP" \
+            -f version="$VERSION" \
+            -f artifact_url="$ARTIFACT_URL"

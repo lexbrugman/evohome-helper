@@ -1,61 +1,102 @@
-import sys
-import types
-from dataclasses import dataclass, field
-from datetime import datetime
-from typing import NamedTuple
-from unittest.mock import AsyncMock
+import inspect
 
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, tzinfo
+from typing import NamedTuple
+from unittest.mock import AsyncMock, Mock
+
+import aiohttp
 import pytest
 
-from evohomeasync2.schemas import SystemMode, ZoneMode
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from evohomeasync2 import DayOfWeek, FaultType, SystemMode, ZoneMode
+from evohomeasync2.exceptions import InvalidScheduleError, InvalidSystemModeError
+
+from evohome_helper.evohome import EvohomeController
+from evohome_helper.evohome_client import EvohomeService
+from settings import AwayMode, Settings
 
 
-if "settings" not in sys.modules:
-    settings = types.SimpleNamespace(
-        EVOHOME_USERNAME="user",
-        EVOHOME_PASSWORD="pass",
-        EVOHOME_LOCATION_NAME="Home",
-        EVOHOME_OFF_TEMP_THRESHOLD=5,
-        EVOHOME_AWAY_MODE="away",
-        EVOHOME_TOKEN_CACHE_PATH="/nonexistent/evohome_token_cache.json",
-        AUTO_ECO_ENABLED=True,
-        AUTO_ECO_OUTSIDE_TEMP_THRESHOLD=14,
-        AUTO_ECO_INSIDE_TEMP_DIFF=2,
-        PRESENCE_HEATING_SCHEDULE_GRACE_TIME=1800,
-        PRESENCE_LAST_HOME_GRACE_TIME=1200,
-        HOMEASSISTANT_URL="http://ha.local",
-        HOMEASSISTANT_TOKEN="token",
-        HOMEASSISTANT_AUTO_ECO_WEATHER_ENTITY="weather.home",
-        HOMEASSISTANT_PRESENCE_ENTITIES=["person.a", "person.b"],
-        INTERVAL=300,
+# aiohttp 3.14 made ClientResponse.stream_writer a required argument, which aioresponses
+# does not yet pass (fixed upstream in pnuckowski/aioresponses#288, not yet released).
+# Default it so aioresponses keeps working. The guard makes this a no-op on aiohttp < 3.14,
+# and real callers always pass stream_writer, so this never affects production code.
+# Remove once aioresponses > 0.7.9 is released.
+if "stream_writer" in inspect.signature(aiohttp.ClientResponse.__init__).parameters:
+    _orig_client_response_init = aiohttp.ClientResponse.__init__
+
+    def _client_response_init(self, *args, **kwargs):
+        kwargs.setdefault("stream_writer", Mock(output_size=0))
+        _orig_client_response_init(self, *args, **kwargs)
+
+    aiohttp.ClientResponse.__init__ = _client_response_init
+
+
+def make_settings(**overrides) -> Settings:
+    defaults = dict(
+        evohome_location_name="Home",
+        evohome_username="user",
+        evohome_password="pass",
+        evohome_away_mode=AwayMode.AWAY,
+        evohome_token_cache_path="/nonexistent/evohome_token_cache.json",
+        homeassistant_url="http://ha.local",
+        homeassistant_websocket_url="ws://ha.local/websocket",
+        homeassistant_token="token",
+        homeassistant_presence_entities=("person.a", "person.b"),
+        homeassistant_auto_eco_weather_entity="weather.home",
+        presence_last_home_grace_time=86400,
+        presence_heating_schedule_grace_time=1800,
+        presence_away_delay=300,
+        auto_eco_enabled=True,
+        auto_eco_outside_temp_threshold=14,
+        auto_eco_inside_temp_diff=2,
+        interval=180,
     )
-    sys.modules["settings"] = settings
+    defaults.update(overrides)
+    return Settings(**defaults)
 
 
-_DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+@pytest.fixture
+def settings():
+    return make_settings()
 
 
-def _make_switchpoint(time_of_day, heat_setpoint):
-    return {"heat_setpoint": float(heat_setpoint), "time_of_day": time_of_day}
+# DayOfWeek is Monday-first; the library returns day_of_week as a DayOfWeek enum member
+_DAY_ORDER = list(DayOfWeek)
 
 
-def _make_day_schedule(day_of_week_int, switchpoints):
-    return {"day_of_week": _DAY_NAMES[day_of_week_int], "switchpoints": switchpoints}
-
-
-def _uniform_schedule(setpoint=20.0, time_of_day="07:00:00"):
-    sp = _make_switchpoint(time_of_day, setpoint)
-    return [_make_day_schedule(d, [sp]) for d in range(7)]
-
-
-@dataclass
 class FakeZone:
-    name: str = "zone"
-    active_faults: list = field(default_factory=list)
-    mode: ZoneMode = ZoneMode.FOLLOW_SCHEDULE
-    temperature_status: dict = field(default_factory=lambda: {"temperature": 19})
-    setpoint_status: dict = field(default_factory=lambda: {"setpoint_mode": "FollowSchedule", "target_heat_temperature": 21})
-    schedule: list = field(default_factory=_uniform_schedule)
+    # not a dataclass: the real evohomeasync2.Zone.schedule is a property that RAISES
+    # when the zone has no schedule, so the fake models that rather than exposing a plain list
+    def __init__(
+        self,
+        name="zone",
+        active_faults=None,
+        mode=ZoneMode.FOLLOW_SCHEDULE,
+        temperature_status=None,
+        setpoint_status=None,
+        schedule=None,
+        zone_id=None,
+    ):
+        self.id = zone_id or f"zone-{name}"
+        self.name = name
+        self.active_faults = [] if active_faults is None else active_faults
+        self.mode = mode
+        self.temperature_status = {"is_available": True, "temperature": 19} if temperature_status is None else temperature_status
+        self.setpoint_status = {"setpoint_mode": ZoneMode.FOLLOW_SCHEDULE, "target_heat_temperature": 21} if setpoint_status is None else setpoint_status
+        self._schedule = EvohomeFactory.uniform_schedule() if schedule is None else schedule
+        # the real library raises InvalidScheduleError from get_schedule() for a zone without one
+        self.get_schedule = AsyncMock(side_effect=self._do_get_schedule)
+
+    async def _do_get_schedule(self):
+        return self.schedule
+
+    @property
+    def schedule(self):
+        if not self._schedule:
+            raise InvalidScheduleError(f"{self.name}: no schedule")
+        return self._schedule
 
 
 @dataclass
@@ -63,12 +104,16 @@ class FakeControlSystem:
     mode: SystemMode = SystemMode.AUTO
     zones: list = field(default_factory=list)
     id: str = "system-1"
+    # the real library raises for modes the installation does not allow; default to
+    # allowing everything so only tests about unsupported modes need to restrict it
+    allowed_modes: tuple = tuple(SystemMode)
 
     def __post_init__(self):
         self.set_mode = AsyncMock(side_effect=self._do_set_mode)
-        self.get_schedules = AsyncMock()
 
     async def _do_set_mode(self, new_mode):
+        if new_mode not in self.allowed_modes:
+            raise InvalidSystemModeError(f"{self.id}: Unsupported system_mode: {new_mode}")
         self.mode = new_mode
 
 
@@ -81,9 +126,11 @@ class FakeGateway:
 class FakeLocation:
     name: str = "Home"
     gateways: list = field(default_factory=list)
+    tzinfo: tzinfo = UTC
 
     def now(self):
-        return datetime.now()
+        # the real Location.now() returns an aware datetime, in the location's own timezone
+        return datetime.now(UTC).astimezone(self.tzinfo)
 
     async def update(self):
         pass
@@ -109,8 +156,13 @@ class EvohomeFactory:
         return FakeZone(**kwargs)
 
     @staticmethod
-    def control_system(mode=SystemMode.AUTO, zones=None, system_id="system-1"):
-        return FakeControlSystem(mode=mode, zones=zones or [], id=system_id)
+    def control_system(mode=SystemMode.AUTO, zones=None, system_id="system-1", allowed_modes=tuple(SystemMode)):
+        return FakeControlSystem(mode=mode, zones=zones or [], id=system_id, allowed_modes=allowed_modes)
+
+    @staticmethod
+    def fault(fault_type=FaultType.ZON_S_CL):
+        # the real library returns active faults as dicts with a fault_type and a since datetime
+        return {"fault_type": fault_type, "since": datetime(2024, 4, 1, 12, 0, 0)}
 
     @staticmethod
     def location(*, name="Home", control_systems=None):
@@ -119,15 +171,27 @@ class EvohomeFactory:
 
     @staticmethod
     def switchpoint(time_of_day, heat_setpoint):
-        return _make_switchpoint(time_of_day, heat_setpoint)
+        return {"heat_setpoint": float(heat_setpoint), "time_of_day": time_of_day}
 
     @staticmethod
     def day_schedule(day_of_week_int, switchpoints):
-        return _make_day_schedule(day_of_week_int, switchpoints)
+        return {"day_of_week": _DAY_ORDER[day_of_week_int], "switchpoints": switchpoints}
 
     @staticmethod
     def uniform_schedule(setpoint=20.0, time_of_day="07:00:00"):
-        return _uniform_schedule(setpoint, time_of_day)
+        # a flat schedule: the same single setpoint every day, so it never increases
+        return EvohomeFactory.daily_schedule((time_of_day, setpoint))
+
+    @staticmethod
+    def daily_schedule(*switchpoints):
+        # the same (time_of_day, setpoint) switch points every day
+        sps = [EvohomeFactory.switchpoint(time_of_day, setpoint) for time_of_day, setpoint in switchpoints]
+        return [EvohomeFactory.day_schedule(d, sps) for d in range(7)]
+
+    @staticmethod
+    def preheat_schedule(setpoint=20.0, time_of_day="07:00:00"):
+        # heating from time_of_day, a night setback from 23:00: the morning switch point is an increase
+        return EvohomeFactory.daily_schedule((time_of_day, setpoint), ("23:00:00", 15.0))
 
     @staticmethod
     def complete_state(*, location_name="Home", zone_mode=ZoneMode.FOLLOW_SCHEDULE, system_mode=SystemMode.AUTO, with_fault=False, setpoint=21, schedule=None):
@@ -135,8 +199,8 @@ class EvohomeFactory:
             name="Living",
             mode=zone_mode,
             setpoint_status={"setpoint_mode": zone_mode, "target_heat_temperature": setpoint},
-            temperature_status={"temperature": 20},
-            active_faults=["fault"] if with_fault else [],
+            temperature_status={"is_available": True, "temperature": 20},
+            active_faults=[EvohomeFactory.fault()] if with_fault else [],
             schedule=schedule if schedule is not None else EvohomeFactory.uniform_schedule(setpoint=float(setpoint)),
         )
         control = EvohomeFactory.control_system(mode=system_mode, zones=[zone])
@@ -149,30 +213,127 @@ def evohome_factory():
     return EvohomeFactory
 
 
-@pytest.fixture
-def installed_evohome_client():
-    from evohome_helper import evohome_client
+class FakeHomeAssistant:
+    """Faithful double of HomeAssistantClient: get_entity_state returns a dict, or None
+    when the request itself failed (an outage, a bad token, a wrong entity id).
 
-    def _build(*, location_name="Home", **state_kwargs):
-        state = EvohomeFactory.complete_state(location_name=location_name, **state_kwargs)
-        client = FakeEvohomeClient(locations=[state.location])
-        evohome_client._evohome_client = client
-        return state
+    NOTE: an entity whose integration is down is NOT a failed request -- HA returns a
+    normal response with state "unavailable"/"unknown"; model that as a state dict."""
+
+    def __init__(self):
+        self._states = {}
+
+    def set_state(self, entity_id, state):
+        self._states[entity_id] = state
+
+    async def get_entity_state(self, entity_id):
+        return self._states.get(entity_id)
+
+    async def close(self):
+        pass
+
+
+@pytest.fixture
+def fake_homeassistant():
+    return FakeHomeAssistant()
+
+
+def trigger_event(from_state, to_state="home"):
+    # shaped like the event Home Assistant sends when a subscribed state trigger fires
+    trigger = {
+        "platform": "state",
+        "entity_id": "person.a",
+        "from_state": {"entity_id": "person.a", "state": from_state, "attributes": {}},
+        "to_state": {"entity_id": "person.a", "state": to_state, "attributes": {}},
+    }
+    return {"id": 1, "type": "event", "event": {"variables": {"trigger": trigger}}}
+
+
+class FakeHomeAssistantWebsocket:
+    """Speaks the server side of Home Assistant's websocket API. Each connection gets the
+    next list of scripted messages; it is then dropped if more are scripted, and kept
+    open (as Home Assistant does) if it was the last."""
+
+    def __init__(self, *scripts, token="token", accept_subscriptions=True):
+        self._scripts = list(scripts)
+        self._token = token
+        self._accept_subscriptions = accept_subscriptions
+        self.connections = 0
+        self.subscriptions = []
+
+    async def handle(self, request):
+        websocket = web.WebSocketResponse()
+        await websocket.prepare(request)
+        self.connections += 1
+
+        await websocket.send_json({"type": "auth_required", "ha_version": "2026.11.0"})
+        auth = await websocket.receive_json()
+        if auth != {"type": "auth", "access_token": self._token}:
+            await websocket.send_json({"type": "auth_invalid", "message": "Invalid access token or password"})
+            await websocket.close()
+            return websocket
+        await websocket.send_json({"type": "auth_ok", "ha_version": "2026.11.0"})
+
+        subscription = await websocket.receive_json()
+        self.subscriptions.append(subscription)
+        if not self._accept_subscriptions:
+            error = {"code": "invalid_format", "message": "required key not provided"}
+            await websocket.send_json({"id": subscription["id"], "type": "result", "success": False, "error": error})
+            await websocket.receive()
+            return websocket
+        await websocket.send_json({"id": subscription["id"], "type": "result", "success": True, "result": None})
+
+        for message in self._scripts.pop(0) if self._scripts else []:
+            await websocket.send_json(message)
+
+        if self._scripts:
+            await websocket.close()
+        else:
+            await websocket.receive()  # until the client goes away
+        return websocket
+
+
+@pytest.fixture
+async def serve_websocket():
+    """Serve a FakeHomeAssistantWebsocket; returns the url it is reachable at."""
+    servers = []
+
+    async def _serve(homeassistant):
+        app = web.Application()
+        app.router.add_get("/websocket", homeassistant.handle)
+        server = TestServer(app)
+        await server.start_server()
+        servers.append(server)
+        return str(server.make_url("/websocket"))
+
+    yield _serve
+
+    for server in servers:
+        await server.close()
+
+
+@pytest.fixture
+def make_service(settings):
+    """Build an EvohomeService, optionally with its cached client pre-installed."""
+
+    def _build(config=None, locations=None, client=None):
+        service = EvohomeService(config or settings)
+        if client is not None:
+            service._client = client
+        elif locations is not None:
+            service._client = FakeEvohomeClient(locations=locations)
+        return service
 
     return _build
 
 
-@pytest.fixture(autouse=True)
-async def reset_state():
-    from evohome_helper import evohome_client, homeassistant, presence
+@pytest.fixture
+def controller_factory(settings):
+    """Build an EvohomeController wired to a real EvohomeService (thin passthrough to the
+    fake control systems)."""
 
-    presence.last_known_presence_state.clear()
-    evohome_client._evohome_client = None
-    evohome_client._schedule_refresh_times.clear()
+    def _build(config=None):
+        config = config or settings
+        return EvohomeController(EvohomeService(config), config)
 
-    yield
-
-    await evohome_client.close()
-    await homeassistant.close()
-
-
+    return _build

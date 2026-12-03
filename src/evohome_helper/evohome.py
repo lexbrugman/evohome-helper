@@ -1,188 +1,167 @@
 import logging
-import settings
 
-from datetime import datetime, timedelta
-from evohomeasync2 import ControlSystem, Location, Zone
-from evohomeasync2.schemas import SystemMode, ZoneMode
-from evohome_helper import evohome_client
-from evohome_helper import weather
-from typing import Generator
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime, time, timedelta
+from typing import NamedTuple
+
+from evohomeasync2 import ControlSystem, DayOfWeek, FaultType, Location, SystemMode, Zone, ZoneMode
+from evohomeasync2.exceptions import InvalidScheduleError
+
+from evohome_helper.evohome_client import EvohomeService, get_control_systems
+from evohome_helper.policy import HeatingMode
+from settings import AwayMode, Settings
 
 logger = logging.getLogger(__name__)
 
-_AWAY_MODE_MAP = {
-    "auto": SystemMode.AUTO,
-    "off": SystemMode.HEATING_OFF,
-    "eco": SystemMode.AUTO_WITH_ECO,
-    "away": SystemMode.AWAY,
-    "day_off": SystemMode.DAY_OFF,
-    "custom": SystemMode.CUSTOM,
+# DayOfWeek is the single source of truth for weekday order; it is Monday-first, matching datetime.weekday()
+_WEEKDAY_INDEX = {day.value: index for index, day in enumerate(DayOfWeek)}
+
+# faults that make a zone's readings and schedule unusable; benign faults (e.g. a low
+# battery) leave the zone heating normally, so it must keep counting toward the
+# setpoint and pre-heat window calculations
+_DATA_UNUSABLE_FAULTS = {
+    FaultType.GWY_X_CL,  # GatewayCommunicationLost
+    FaultType.ZON_A_CL,  # TempZoneActuatorCommunicationLost
+    FaultType.ZON_S_CL,  # TempZoneSensorCommunicationLost
 }
 
-_DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+def _zone_data_is_unusable(zone: Zone) -> bool:
+    # unknown fault types are assumed benign: the zone's data may well still be fine
+    return any(fault["fault_type"] in _DATA_UNUSABLE_FAULTS for fault in zone.active_faults)
+
+
+def _usable_zones(control_system: ControlSystem) -> Iterator[Zone]:
+    return (zone for zone in control_system.zones if not _zone_data_is_unusable(zone))
+
+
+class SwitchPoint(NamedTuple):
+    at: datetime  # its most recent occurrence
+    setpoint: float
+
+
+@dataclass(frozen=True)
+class ScheduleSummary:
+    """What the schedules of the usable zones say, at one moment."""
+
+    # the *scheduled* setpoint, not the current target: in away mode the target is the
+    # away setpoint, which says nothing about how much heat the zones will want
+    highest_setpoint: float | None  # None: no zone has a usable schedule
+    seconds_since_increase: float | None  # None: no schedule ever raises a setpoint
 
 
 def get_current_time(location: Location) -> datetime:
+    # the location's own local time: switch points are local wall-clock times there
     return location.now().replace(microsecond=0)
 
 
 def _switchpoint_to_datetime(day_of_week: str, time_of_day: str, now: datetime) -> datetime:
-    target_weekday = _DAY_NAMES.index(day_of_week)
+    target_weekday = _WEEKDAY_INDEX[str(day_of_week).lower()]
     days_ago = (now.weekday() - target_weekday) % 7
-    hour, minute, second = (int(x) for x in time_of_day.split(":"))
     switchpoint_date = now.date() - timedelta(days=days_ago)
-    switchpoint_datetime = datetime(switchpoint_date.year, switchpoint_date.month, switchpoint_date.day, hour, minute, second, tzinfo=now.tzinfo)
+    switchpoint_datetime = datetime.combine(switchpoint_date, time.fromisoformat(time_of_day), tzinfo=now.tzinfo)
     if switchpoint_datetime > now:
         switchpoint_datetime -= timedelta(weeks=1)
     return switchpoint_datetime
 
 
-def _get_zone_switch_points(zone: Zone, now: datetime) -> list[tuple[datetime, float]]:
-    result = []
-    for day_schedule in zone.schedule:
-        for switchpoint in day_schedule["switchpoints"]:
-            switchpoint_datetime = _switchpoint_to_datetime(day_schedule["day_of_week"], switchpoint["time_of_day"], now)
-            result.append((switchpoint_datetime, switchpoint["heat_setpoint"]))
-    result.sort(key=lambda x: x[0])
-    return result
+def _get_zone_switch_points(zone: Zone, now: datetime) -> list[SwitchPoint]:
+    """The zone's switch points of the past week, oldest first, so the last one is the
+    active one; none for a zone without a (valid) schedule."""
+    try:
+        schedule = zone.schedule
+    except InvalidScheduleError:
+        return []
+
+    switch_points = [
+        SwitchPoint(_switchpoint_to_datetime(day_schedule["day_of_week"], switchpoint["time_of_day"], now), switchpoint["heat_setpoint"])
+        for day_schedule in schedule
+        for switchpoint in day_schedule["switchpoints"]
+    ]
+    return sorted(switch_points, key=lambda switch_point: switch_point.at)
 
 
-def _get_last_heating_switchpoint(zone: Zone, now: datetime) -> tuple[datetime, float] | None:
-    last_heating_datetime = None
-    last_heating_temperature = None
-    for switchpoint_datetime, switchpoint_temperature in _get_zone_switch_points(zone, now):
-        if not _is_considered_off(switchpoint_temperature):
-            last_heating_datetime = switchpoint_datetime
-            last_heating_temperature = switchpoint_temperature
-
-    if last_heating_datetime is None or last_heating_temperature is None:
-        return None
-
-    return last_heating_datetime, last_heating_temperature
+def _get_last_setpoint_increase(switch_points: list[SwitchPoint]) -> SwitchPoint | None:
+    # a scheduled setpoint increase is where the schedule expects people (waking up,
+    # coming home); decreases (setbacks) are not, whatever the temperatures involved
+    last_increase = None
+    for index, switch_point in enumerate(switch_points):
+        # the week is cyclic, so the earliest switch point follows the latest one
+        if switch_point.setpoint > switch_points[index - 1].setpoint:
+            last_increase = switch_point
+    return last_increase
 
 
-def _get_active_setpoint(zone: Zone, now: datetime) -> float | None:
-    switch_points = _get_zone_switch_points(zone, now)
-    if not switch_points:
-        return None
-    return switch_points[-1][1]
+# the vendor's mode for each away_mode option
+_AWAY_SYSTEM_MODES = {
+    AwayMode.AWAY: SystemMode.AWAY,
+    AwayMode.ECO: SystemMode.AUTO_WITH_ECO,
+    AwayMode.CUSTOM: SystemMode.CUSTOM,
+    AwayMode.OFF: SystemMode.HEATING_OFF,
+}
 
 
-def is_in_schedule_grace_period(location: Location) -> bool:
-    now = get_current_time(location)
+class EvohomeController:
+    """Evohome-side facts for the policy (zones, schedule) and applying its decision."""
 
-    zones = get_zones(location)
-    for zone in zones:
-        switch_point = _get_last_heating_switchpoint(zone, now)
-        if switch_point is None:
-            logger.debug("no scheduled heating switch point found for %s", zone.name)
-            continue
+    def __init__(self, evohome_service: EvohomeService, settings: Settings):
+        self._evohome = evohome_service
+        # the vendor's mode for each decision; any other mode is one the user set by hand
+        self._system_modes = {
+            HeatingMode.NORMAL: SystemMode.AUTO,
+            HeatingMode.ECO: SystemMode.AUTO_WITH_ECO,
+            HeatingMode.AWAY: _AWAY_SYSTEM_MODES[settings.evohome_away_mode],
+        }
+        # a mode the user set by hand (anything we never set ourselves) must be left alone
+        self._override_modes = set(SystemMode) - set(self._system_modes.values())
 
-        switch_point_start, switch_point_temperature = switch_point
-        logger.debug(
-            "last scheduled switch point for %s was at: %s (%s degrees celsius)",
-            zone.name,
-            switch_point_start,
-            switch_point_temperature,
-        )
+    def get_zones(self, location: Location) -> Iterator[Zone]:
+        for control_system in get_control_systems(location):
+            yield from _usable_zones(control_system)
 
-        since_switch_point = now - switch_point_start
-        if since_switch_point.total_seconds() < settings.PRESENCE_HEATING_SCHEDULE_GRACE_TIME:
-            return True
+    def get_schedule_summary(self, location: Location) -> ScheduleSummary:
+        # one reading of the clock, and each zone's switch points worked out once
+        now = get_current_time(location)
+        active_setpoints = []
+        increase_times = []
 
-    return False
+        for zone in self.get_zones(location):
+            switch_points = _get_zone_switch_points(zone, now)
+            if switch_points:
+                active_setpoints.append(switch_points[-1].setpoint)
 
-
-def get_zones(location: Location) -> Generator[Zone, None, None]:
-    for control_system in evohome_client.get_control_systems(location):
-        for zone in control_system.zones:
-            if zone.active_faults:
+            increase = _get_last_setpoint_increase(switch_points)
+            if increase is None:
+                logger.debug("no scheduled setpoint increase found for %s", zone.name)
                 continue
 
-            yield zone
+            logger.debug("last scheduled setpoint increase for %s was at: %s (%s degrees celsius)", zone.name, increase.at, increase.setpoint)
+            increase_times.append(increase.at)
 
+        return ScheduleSummary(
+            highest_setpoint=max(active_setpoints, default=None),
+            # elapsed time in UTC: between two local times of the same timezone, Python
+            # subtracts wall-clock times, which is an hour off across a DST change
+            seconds_since_increase=(now.astimezone(UTC) - max(increase_times).astimezone(UTC)).total_seconds() if increase_times else None,
+        )
 
-def _is_considered_off(temperature: float) -> bool:
-    return temperature <= settings.EVOHOME_OFF_TEMP_THRESHOLD
+    async def apply(self, mode: HeatingMode, location: Location) -> None:
+        new_mode = self._system_modes[mode]
+        for control_system in get_control_systems(location):
+            if new_mode == control_system.mode:
+                continue
 
+            if self._is_override_enabled(control_system):
+                logger.warning("not changing thermostat (%s) mode, override is set", control_system.id)
+                continue
 
-def _get_desired_away_mode() -> SystemMode:
-    return _AWAY_MODE_MAP[settings.EVOHOME_AWAY_MODE]
+            logger.info("changing thermostat (%s) mode to '%s'", control_system.id, new_mode)
+            await self._evohome.set_system_mode(control_system, new_mode)
 
+    def _is_override_enabled(self, control_system: ControlSystem) -> bool:
+        if control_system.mode in self._override_modes:
+            return True
 
-def _get_override_modes() -> set:
-    excluded = {SystemMode.AUTO, SystemMode.AUTO_WITH_ECO, _get_desired_away_mode()}
-    return set(SystemMode) - excluded
-
-
-def _is_override_enabled(control_system: ControlSystem) -> bool:
-    current_mode = control_system.mode
-    if current_mode in _get_override_modes():
-        return True
-
-    return any(zone.mode != ZoneMode.FOLLOW_SCHEDULE for zone in control_system.zones)
-
-
-async def _is_normal_heating_needed(location: Location) -> bool:
-    if not settings.AUTO_ECO_ENABLED:
-        return True
-
-    outside_temp_threshold = settings.AUTO_ECO_OUTSIDE_TEMP_THRESHOLD
-    inside_temp_diff = settings.AUTO_ECO_INSIDE_TEMP_DIFF
-    highest_set_point_temp = _get_highest_set_point_temp(location)
-
-    # no valid active setpoint, or all zones are off?
-    if highest_set_point_temp is None or _is_considered_off(highest_set_point_temp):
-        return True
-
-    # can we fetch a valid temperature?
-    outside_current_temp = await weather.get_current_temperature()
-    if outside_current_temp is None:
-        return True
-
-    logger.debug(
-        "current outside temperature: %s degrees celsius",
-        outside_current_temp,
-    )
-
-    # are we below the eco mode threshold?
-    if outside_current_temp < outside_temp_threshold:
-        return True
-
-    return outside_current_temp + inside_temp_diff < highest_set_point_temp
-
-
-def _get_highest_set_point_temp(location: Location) -> float | None:
-    zones = list(get_zones(location))
-    if not zones:
-        return None
-    now = get_current_time(location)
-    active_setpoints = (_get_active_setpoint(zone, now) for zone in zones)
-    valid_setpoints = filter(lambda setpoint: setpoint is not None, active_setpoints)
-    return max(valid_setpoints, default=None)
-
-
-async def _set_mode(new_mode: SystemMode, location: Location) -> None:
-    for control_system in evohome_client.get_control_systems(location):
-        current_mode = control_system.mode
-        if new_mode == current_mode:
-            continue
-
-        if _is_override_enabled(control_system):
-            logger.warning("not changing thermostat (%s) mode, override is set", control_system.id)
-            continue
-
-        logger.debug("changing thermostat (%s) mode to '%s'", control_system.id, new_mode)
-        await evohome_client.set_system_mode(control_system, new_mode)
-
-
-async def set_normal(location: Location) -> None:
-    if await _is_normal_heating_needed(location):
-        await _set_mode(SystemMode.AUTO, location)
-    else:
-        await _set_mode(SystemMode.AUTO_WITH_ECO, location)
-
-
-async def set_away(location: Location) -> None:
-    desired_away_mode = _get_desired_away_mode()
-    await _set_mode(desired_away_mode, location)
+        # a zone whose data is unusable cannot report a meaningful mode either
+        return any(zone.mode != ZoneMode.FOLLOW_SCHEDULE for zone in _usable_zones(control_system))
